@@ -302,6 +302,8 @@ dialog.wle-dialog .cdx-dialog__header,dialog.wle-dialog .cdx-dialog__footer{flex
   .fs div{padding:10px 12px}
   .card:hover{border-color:var(--border-color-subtle)}
 }
+.aibadge { position:absolute; left:6px; bottom:6px; padding:1px 6px; border-radius:2px; font-size:12px; font-weight:bold; color:#fff; }
+.aibadge.strong { background:#b32424; } .aibadge.weak { background:#ac6600; }
 </style>
 </head>
 <body>
@@ -338,6 +340,7 @@ dialog.wle-dialog .cdx-dialog__header,dialog.wle-dialog .cdx-dialog__footer{flex
   <div class="menu" id="runMenu">
     <button class="cdx-button cdx-button--weight-quiet" title="Дії з прогоном" aria-label="Дії з прогоном">⋯</button>
     <div class="menu-list" role="menu">
+      <button class="menu-item" id="aiCheckBtn" title="Завантажує оригінали й шукає сліди ШІ в метаданих; нічого не відсіює">Перевірити на ШІ (якісна номінація)</button>
       <button class="menu-item" id="renameRun">Перейменувати</button>
       <button class="menu-item" id="retryErrors">Повторити фото з помилками</button>
       <button class="menu-item" id="reanalyzeRun">Переаналізувати всі фото</button>
@@ -1038,6 +1041,20 @@ function reasonLabel(r) {
   return r.code;
 }
 
+function aiBadge(it) {
+  const a = it.ai; if (!a || (a.level !== "strong" && a.level !== "weak")) return "";
+  const t = a.signals.filter(x => !x.info).map(x => x.text).join("\n");
+  return `<span class="aibadge ${a.level}" title="${esc(t)}">${a.level === "strong" ? "ШІ?" : "ШІ ?"}</span>`;
+}
+function aiSide(it) {
+  const a = it.ai;
+  if (!a) return `<dt>Перевірка на ШІ</dt><dd class="muted">не виконувалась</dd>`;
+  if (a.level === "error") return `<dt>Перевірка на ШІ</dt><dd class="muted">помилка: ${esc(a.error || "")}</dd>`;
+  const lead = a.level === "strong" ? "Знайдено сліди ШІ" : a.level === "weak" ? "Слабкі ознаки, потрібна ручна перевірка" : "Слідів ШІ в метаданих не знайдено";
+  const cam = Object.entries(a.exif || {}).map(([k, v]) => `${k}: ${v}`).join(", ");
+  return `<dt>Перевірка на ШІ</dt><dd class="small"><b>${lead}</b>${a.signals.map(x => `<br>• ${esc(x.text)}`).join("")}${cam ? `<br><span class="muted">${esc(cam)}</span>` : ""}
+    <br><span class="muted">Відсутність слідів не доводить, що фото справжнє.</span></dd>`;
+}
 function cardHTML(it) {
   const tags = it.reasons.map(r => chip(reasonLabel(r), r.code === "error" ? "warning" : "error",
                                          r.code === "error" ? it.error : "")).join("");
@@ -1056,7 +1073,7 @@ function cardHTML(it) {
     <div class="thumb" data-open="${it.id}">
       <img loading="lazy" src="${it.thumb}" alt="${esc(it.title)}" onload="placeOverlay(this)">
       ${textBoxesHTML(it)}
-      <div class="tags">${tags}</div>${mb}
+      <div class="tags">${tags}</div>${mb}${aiBadge(it)}
     </div>
     <div class="cbody">
       <div class="ctitle" title="${esc(it.title)}">${esc(it.title.replace(/^File:/, ""))}</div>
@@ -1206,6 +1223,7 @@ function renderLbSide() {
     <div class="lb-actions lb-full">${decisionBtns(it, "", true)}</div>
     <div class="cdx-text-input"><textarea id="noteInput" placeholder="Нотатка (необов'язково)" aria-label="Нотатка">${esc(it.note || "")}</textarea></div>
     <dl class="kv">
+      ${aiSide(it)}
       <dt>Автор</dt><dd>${esc(it.author || "—")}</dd>
       ${it.monument_id ? `<dt>Пам'ятка</dt><dd>${esc(it.monument_id)}${it.year ? ` · ${it.year} р.` : ` <span class="muted">(рік невідомий)</span>`}</dd>` : ""}
       ${it.categories ? `<dt>Категорії</dt><dd class="small" style="word-break:break-word">${esc(it.categories)}</dd>` : ""}
@@ -1390,6 +1408,20 @@ bindMenu($("#exportMenu")); bindMenu($("#runMenu")); bindMenu($("#campSeg")); bi
 $$(".hover-menu").forEach(m => {
   m.addEventListener("click", e => { if (e.target.closest(".menu-item")) { m.classList.add("nohover"); m.classList.remove("open"); document.activeElement?.blur(); } });
   m.addEventListener("mouseleave", () => m.classList.remove("nohover"));
+});
+$("#aiCheckBtn").addEventListener("click", async () => {
+  if (!S.run) return;
+  if (!confirm("Завантажити оригінали фото, що пройшли фільтри, і перевірити їхні метадані на сліди ШІ?\n\nФайли Commons завантажуються тимчасово й видаляються одразу після перевірки. Фото нічого не відсіює автоматично.")) return;
+  try { await api(`/api/runs/${S.run.id}/ai-check`, {method:"POST"}); } catch (e) { toast(e.message || "Не вдалося", "error"); return; }
+  toast("Перевіряю оригінали…", "notice");
+  const poll = async () => {
+    const st = await api(`/api/runs/${S.run.id}/ai-check`);
+    $("#runMsg").textContent = st.status === "running" ? `Перевірка на ШІ: ${st.done}/${st.total}` : "";
+    if (st.status === "running") return setTimeout(poll, 1500);
+    toast(st.status === "done" ? "Перевірку на ШІ завершено" : "Помилка перевірки: " + (st.message || ""), st.status === "done" ? "success" : "error");
+    refresh();
+  };
+  poll();
 });
 $("#exportMenu").addEventListener("click", async e => {
   const b = e.target.closest("[data-export]"); if (!b) return;

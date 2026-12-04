@@ -22,6 +22,7 @@ from . import __version__, config
 from .config import Thresholds
 from .store import Store
 from .verdict import REASON_LABELS, evaluate, reasons_text
+from .ai_check import AiScanner
 from .worker import Worker
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -110,7 +111,7 @@ def _public(item: dict) -> dict:
     keys = ("id", "seq", "title", "author", "page_id", "page_url", "timestamp", "width", "height",
             "status", "error", "blur", "blur_global", "sign", "text_area", "text", "watermark", "text_boxes",
             "sign_object", "sign_object_box", "monument_id", "categories", "year",
-            "persons", "person_area",
+            "persons", "person_area", "ai",
             "horizon_angle", "horizon_conf", "horizon_row", "shadows", "highlights", "sat_clip",
             "outdated", "reasons", "auto_verdict", "verdict", "manual", "note")
     d = {k: item.get(k) for k in keys}
@@ -133,6 +134,8 @@ def create_app(store: Store | None = None, worker: Worker | None = None) -> Fast
     app.state.store = store
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     app.state.worker = worker
+    ai_scanner = AiScanner(store)
+    app.state.ai_scanner = ai_scanner
 
     def run_or_404(run_id: int) -> dict:
         run = store.get_run(run_id)
@@ -314,6 +317,11 @@ def create_app(store: Store | None = None, worker: Worker | None = None) -> Fast
         t = Thresholds.from_dict(q.thresholds if q.thresholds is not None else run["thresholds"])
         images = store.images(run_id)
         items = _merge(images, evaluate(images, t, store.pairs(run_id)))
+        ai = store.ai_checks(run_id)
+        for it in items:
+            a = ai.get(it["id"])
+            it["ai"] = {"level": a["level"], "signals": a.get("signals", []), "exif": a.get("exif", {}),
+                        "error": a.get("error")} if a else None
 
         summary = {"total": len(items), "ok": 0, "flagged": 0, "error": 0, "pending": 0,
                    "manual": 0, "auto_flagged": 0, "overridden": 0,
@@ -395,6 +403,27 @@ def create_app(store: Store | None = None, worker: Worker | None = None) -> Fast
         store.set_manual(image_id, body.decision, body.note)
         img = store.image(image_id)
         return {"id": image_id, "manual": img["manual"], "note": img["note"]}
+
+    # ─── Перевірка на ШІ (опційно, лише позначає; нічого не відсіює) ─────────
+    @app.post("/api/runs/{run_id}/ai-check")
+    def ai_check(run_id: int, only_ok: bool = True):
+        """Завантажує оригінали (Commons — тимчасово) і шукає сліди ШІ в метаданих."""
+        run = run_or_404(run_id)
+        t = Thresholds.from_dict(run["thresholds"])
+        images = store.images(run_id)
+        evals = {e["id"]: e for e in evaluate(images, t, store.pairs(run_id))}
+        sel = [i for i in images if i.get("status") == "done"
+               and (not only_ok or evals[i["id"]]["verdict"] == "ok")]
+        if not sel:
+            raise HTTPException(400, "Немає фото для перевірки")
+        if not ai_scanner.start(run_id, sel):
+            raise HTTPException(409, "Перевірка вже виконується")
+        return ai_scanner.state(run_id)
+
+    @app.get("/api/runs/{run_id}/ai-check")
+    def ai_check_state(run_id: int):
+        run_or_404(run_id)
+        return ai_scanner.state(run_id)
 
     @app.post("/api/runs/{run_id}/decisions")
     def bulk_decision(run_id: int, body: BulkDecision):

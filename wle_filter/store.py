@@ -59,6 +59,15 @@ CREATE TABLE IF NOT EXISTS pairs (
     PRIMARY KEY (a, b)
 );
 CREATE INDEX IF NOT EXISTS idx_pairs_run ON pairs(run_id);
+-- Перевірка походження (ШІ) за метаданими оригіналу; не впливає на вердикт
+CREATE TABLE IF NOT EXISTS ai_checks (
+    image_id   INTEGER PRIMARY KEY REFERENCES images(id) ON DELETE CASCADE,
+    run_id     INTEGER NOT NULL,
+    level      TEXT NOT NULL,
+    result     TEXT NOT NULL,
+    checked_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_run ON ai_checks(run_id);
 -- Роки побудови пам'яток (WLM): спільні для всіх прогонів, підвантажуються в будь-який момент
 CREATE TABLE IF NOT EXISTS monument_years (
     monument_id TEXT PRIMARY KEY,
@@ -174,6 +183,15 @@ class Store:
     def set_run_thresholds(self, run_id: int, thresholds: dict):
         self._exec("UPDATE runs SET thresholds=?, updated_at=? WHERE id=?",
                    (json.dumps(thresholds), now(), run_id))
+
+    def save_ai_check(self, run_id: int, image_id: int, result: dict):
+        self._exec("INSERT OR REPLACE INTO ai_checks(image_id, run_id, level, result, checked_at)"
+                   " VALUES (?,?,?,?,?)",
+                   (image_id, run_id, result.get("level", "none"), json.dumps(result), now()))
+
+    def ai_checks(self, run_id: int) -> dict[int, dict]:
+        return {r["image_id"]: {**json.loads(r["result"]), "level": r["level"]}
+                for r in self._all("SELECT image_id, level, result FROM ai_checks WHERE run_id=?", (run_id,))}
 
     def set_run_options(self, run_id: int, options: dict):
         self._exec("UPDATE runs SET options=?, updated_at=? WHERE id=?",

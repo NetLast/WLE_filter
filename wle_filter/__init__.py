@@ -10,4 +10,4 @@
     server    — FastAPI: REST API + веб-інтерфейс
 """
 
-__version__ = "3.4.0"
+__version__ = "3.5.0"
