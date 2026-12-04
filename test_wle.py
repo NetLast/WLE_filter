@@ -906,3 +906,89 @@ class TestCampaigns(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestAiCheck(unittest.TestCase):
+    def _img(self, d, name, exif=None, extra=b"", size=(1200, 900), fmt="JPEG"):
+        from PIL import Image
+        p = Path(d) / name
+        im = Image.new("RGB", size, (90, 120, 80))
+        kw = {}
+        if exif:
+            ex = Image.Exif()
+            for k, v in exif.items():
+                ex[k] = v
+            kw["exif"] = ex
+        im.save(p, fmt, **kw)
+        if extra:
+            with open(p, "ab") as f:
+                f.write(extra)
+        return p
+
+    def test_levels(self):
+        from wle_filter import ai_check
+        with tempfile.TemporaryDirectory() as d:
+            cam = self._img(d, "cam.jpg", {271: "Canon", 272: "EOS 5D"})
+            self.assertEqual(ai_check.analyze_file(cam)["level"], "none")
+            bare = self._img(d, "bare.jpg")
+            r = ai_check.analyze_file(bare)
+            self.assertEqual(r["level"], "weak")
+            self.assertEqual(r["signals"][0]["code"], "no_exif")
+            small = self._img(d, "small.jpg", size=(300, 200))
+            self.assertEqual(ai_check.analyze_file(small)["level"], "none")
+            gen = self._img(d, "gen.jpg", {305: "Midjourney v6"})
+            r = ai_check.analyze_file(gen)
+            self.assertEqual(r["level"], "strong")
+            iptc = self._img(d, "iptc.jpg", {271: "X"}, b"http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia")
+            self.assertEqual(ai_check.analyze_file(iptc)["level"], "strong")
+            png = self._img(d, "a.png", extra=b"tEXtparameters\x00a prompt, Steps: 20", fmt="PNG")
+            self.assertEqual(ai_check.analyze_file(png)["level"], "strong")
+            c2 = self._img(d, "c2.jpg", {271: "Sony"}, b"jumbf c2pa manifest")
+            r = ai_check.analyze_file(c2)
+            self.assertEqual(r["level"], "weak")
+            bad = Path(d) / "bad.jpg"
+            bad.write_bytes(b"not an image")
+            self.assertEqual(ai_check.analyze_file(bad)["level"], "none")
+
+    def test_scan_local(self):
+        from wle_filter import ai_check
+        with tempfile.TemporaryDirectory() as d:
+            store = Store(Path(d) / "t.db")
+            run = store.create_run("x", "", "folder", d, {})
+            gen = self._img(d, "gen.jpg", {305: "Stable Diffusion"})
+            cam = self._img(d, "cam.jpg", {271: "Nikon", 272: "D850"})
+            store.add_candidates(run, [
+                {"key": "gen", "title": "gen.jpg", "local_path": str(gen)},
+                {"key": "cam", "title": "cam.jpg", "local_path": str(cam)}])
+            imgs = store.images(run)
+            sc = ai_check.AiScanner(store)
+            self.assertTrue(sc.start(run, imgs))
+            sc.join(run)
+            self.assertEqual(sc.state(run)["status"], "done")
+            res = store.ai_checks(run)
+            by = {i["title"]: res[i["id"]]["level"] for i in imgs}
+            self.assertEqual(by, {"gen.jpg": "strong", "cam.jpg": "none"})
+            self.assertTrue(gen.exists() and cam.exists())   # локальні файли не видаляються
+
+
+class TestAiCheckApi(unittest.TestCase):
+    def test_api_flow(self):
+        from fastapi.testclient import TestClient
+        from wle_filter.server import create_app
+        with tempfile.TemporaryDirectory() as d:
+            ph = Path(d) / "p"; ph.mkdir()
+            Image.new("RGB", (1200, 900), (80, 110, 70)).save(ph / "a.jpg")
+            store = Store(Path(d) / "t.db")
+            app = create_app(store, Worker(store))
+            c = TestClient(app)
+            run = store.create_run("x", "", "folder", str(ph), config.Thresholds().to_dict())
+            store.add_candidates(run, [{"key": "a", "title": "a.jpg", "local_path": str(ph / "a.jpg")}])
+            iid = store.images(run)[0]["id"]
+            self.assertEqual(c.post(f"/api/runs/{run}/ai-check").status_code, 400)   # ще не проаналізовано
+            store.save_metrics(iid, {"blur": 500.0, "sign": 0.0, "dhash": "0" * 16, "phash": "0" * 16, "persons": []})
+            r = c.post(f"/api/runs/{run}/ai-check")
+            self.assertEqual(r.status_code, 200, r.text)
+            app.state.ai_scanner.join(run)
+            self.assertEqual(c.get(f"/api/runs/{run}/ai-check").json()["status"], "done")
+            items = c.post(f"/api/runs/{run}/results", json={"view": "all"}).json()["items"]
+            self.assertEqual(items[0]["ai"]["level"], "weak")
