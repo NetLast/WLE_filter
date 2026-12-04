@@ -324,6 +324,7 @@ dialog.wle-dialog .cdx-dialog__header,dialog.wle-dialog .cdx-dialog__footer{flex
       <div class="cdx-progress-bar__bar cdx-progress-bar__bar--determinate" id="bar"></div>
     </div>
     <span id="runMsg" class="muted small"></span>
+    <span id="aiMsg" class="small" style="white-space:nowrap;font-weight:bold"></span>
   </div>
   <button id="pauseBtn" class="cdx-button" hidden>⏸ Пауза</button>
   <button id="resumeBtn" class="cdx-button cdx-button--action-progressive" hidden>▶ Продовжити</button>
@@ -1416,7 +1417,8 @@ $("#aiCheckBtn").addEventListener("click", async () => {
   toast("Перевіряю оригінали…", "notice");
   const poll = async () => {
     const st = await api(`/api/runs/${S.run.id}/ai-check`);
-    $("#runMsg").textContent = st.status === "running" ? `Перевірка на ШІ: ${st.done}/${st.total}` : "";
+    $("#aiMsg").textContent = st.status === "running" ? `🔍 Перевірка на ШІ: ${st.done}/${st.total}` : "";
+    if (st.status === "running" && st.done % 5 === 0) refresh();
     if (st.status === "running") return setTimeout(poll, 1500);
     toast(st.status === "done" ? "Перевірку на ШІ завершено" : "Помилка перевірки: " + (st.message || ""), st.status === "done" ? "success" : "error");
     refresh();
