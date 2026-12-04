@@ -992,3 +992,26 @@ class TestAiCheckApi(unittest.TestCase):
             self.assertEqual(c.get(f"/api/runs/{run}/ai-check").json()["status"], "done")
             items = c.post(f"/api/runs/{run}/results", json={"view": "all"}).json()["items"]
             self.assertEqual(items[0]["ai"]["level"], "weak")
+
+
+class TestAiFetchHead(unittest.TestCase):
+    def test_retry_after_then_ok(self):
+        from wle_filter import ai_check
+        r429 = MagicMock(status_code=429, headers={"Retry-After": "0"})
+        ok = MagicMock(status_code=206, headers={})
+        ok.iter_content.return_value = [b"x" * 100]
+        s = MagicMock(); s.get.side_effect = [r429, ok]
+        with tempfile.TemporaryDirectory() as d:
+            ai_check.fetch_head(s, "u", Path(d) / "a")
+            self.assertEqual((Path(d) / "a").stat().st_size, 100)
+        self.assertEqual(s.get.call_count, 2)
+
+    def test_truncated_jpeg_still_analyzed(self):
+        from wle_filter import ai_check
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "t.jpg"
+            ex = Image.Exif(); ex[305] = "Midjourney"
+            Image.effect_noise((2000, 1500), 80).convert("RGB").save(p, "JPEG", exif=ex)
+            data = p.read_bytes()
+            p.write_bytes(data[:len(data) // 3])           # як після Range-запиту
+            self.assertEqual(ai_check.analyze_file(p)["level"], "strong")

@@ -16,12 +16,13 @@ from __future__ import annotations
 import re
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import requests
 from PIL import ExifTags, Image
 
-from . import sources
+from . import config, sources
 
 # Підрядки (нижній регістр), що вказують на генератор. Перевіряються в сирих байтах файлу:
 # так ловляться EXIF, XMP, PNG-текст і прочитні рядки C2PA-маніфесту.
@@ -137,8 +138,45 @@ def original_urls(session: requests.Session, titles: list[str]) -> dict[str, str
     return out
 
 
+HEAD_BYTES = 1_500_000     # EXIF/XMP/C2PA лежать на початку файлу, повний оригінал не потрібен
+PAUSE_S = 1.0              # пауза між файлами, щоб не впиратися в ліміт Wikimedia
+
+
+def fetch_head(session: requests.Session, url: str, dest: Path, nbytes: int = HEAD_BYTES) -> None:
+    """Качає лише початок файлу (Range), поважає Retry-After, швидко здається при 429."""
+    last = "download_failed"
+    for attempt in range(4):
+        try:
+            r = session.get(url, headers={**config.HTTP_HEADERS, "Range": f"bytes=0-{nbytes - 1}"},
+                            timeout=25, stream=True)
+            if r.status_code in (200, 206):
+                buf = bytearray()
+                for chunk in r.iter_content(65536):
+                    buf += chunk
+                    if len(buf) >= nbytes:
+                        break
+                r.close()
+                dest.write_bytes(bytes(buf))
+                return
+            if r.status_code == 429:
+                try:
+                    wait = float(r.headers.get("Retry-After", ""))
+                except ValueError:
+                    wait = 5 * (attempt + 1)
+                r.close()
+                last = "download_failed: 429 (ліміт Wikimedia)"
+                time.sleep(min(wait, 30))
+                continue
+            r.close()
+            raise RuntimeError(f"download_failed: HTTP {r.status_code}")
+        except requests.RequestException as e:
+            last = f"download_failed: {type(e).__name__}"
+            time.sleep(2)
+    raise RuntimeError(last)
+
+
 class AiScanner:
-    """Завантажує оригінали (для Commons — у тимчасову теку, видаляє після перевірки)
+    """Читає початок оригіналів (для Commons — у тимчасову теку, видаляє після перевірки)
     і зберігає знайдені ознаки в таблицю ai_checks."""
 
     def __init__(self, store):
@@ -179,7 +217,8 @@ class AiScanner:
                             if not url:
                                 raise RuntimeError("немає URL оригіналу")
                             path = Path(tmp) / f"{img['id']}{Path(url).suffix or '.jpg'}"
-                            sources.download(url, path, session)
+                            fetch_head(session, url, path)
+                            time.sleep(PAUSE_S)
                         res = analyze_file(path)
                         res["classifiers"] = run_classifiers(path)
                         if not local:
